@@ -1,0 +1,38 @@
+{
+  "name": "ops-notifier",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Synchronous notification service for ticketing OPS: Telegram (with forum topic support) and optional WhatsApp via Baileys, built on Express.",
+  "type": "module",
+  "packageManager": "yarn@4.18.1",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@hapi/boom": "^9.1.4",
+    "@whiskeysockets/baileys": "7.2.4",
+    "dotenv": "^17.4.2",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "pino": "^9.14.0",
+    "qrcode": "^1.5.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.19.0",
+    "@types/qrcode": "^1.5.6",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

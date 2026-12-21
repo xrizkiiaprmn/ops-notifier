@@ -1,0 +1,41 @@
+services:
+  ops-notifier:
+    build: .
+    image: ops-notifier:latest
+    container_name: ops-notifier
+    restart: unless-stopped
+    # PID 1 yang benar: sinyal stop diteruskan ke Node untuk graceful shutdown.
+    init: true
+
+    # Semua variabel (API_TOKEN, DEFAULT_GROUP_JID, Telegram, dll) dibaca dari .env.
+    env_file:
+      - .env
+    environment:
+      # Di dalam container, server harus bind ke 0.0.0.0 agar port mapping bekerja.
+      HOST: 0.0.0.0
+      PORT: 3001
+      AUTH_DIR: /app/auth_state
+
+    ports:
+      # Hanya dibuka di loopback VPS: Next.js di VPS yang sama memanggil
+      # http://127.0.0.1:3001. Tidak terekspos ke internet.
+      # Jika Next.js ada di container lain: gabungkan ke network yang sama,
+      # panggil http://ops-notifier:3001, lalu hapus port mapping ini.
+      - "127.0.0.1:3001:3001"
+
+    volumes:
+      # Volume persisten untuk auth_state. Bertahan saat container dibuat ulang.
+      # Alternatif bind mount: ./auth_state:/app/auth_state
+      - ops_auth_state:/app/auth_state
+
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+    mem_limit: 300m
+
+volumes:
+  ops_auth_state:

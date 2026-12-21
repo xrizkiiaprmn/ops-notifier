@@ -1,0 +1,57 @@
+# ============================================================================
+# ops-notifier - .gitignore
+# ============================================================================
+
+# --- Dependencies -----------------------------------------------------------
+node_modules/
+
+# Yarn 4 (Berry) — cache/install-state lokal tidak di-commit
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/sdks
+!.yarn/versions
+.pnp.*
+
+# Repo ini memakai Yarn 4 (yarn.lock); abaikan lockfile npm agar tidak tertukar.
+package-lock.json
+
+# --- Build output -----------------------------------------------------------
+dist/
+*.tsbuildinfo
+
+# --- Secrets & runtime state (JANGAN pernah di-commit) ----------------------
+# File .env asli berisi token API, token bot Telegram, dll.
+# .env.example tetap di-commit sebagai template.
+.env
+.env.*
+!.env.example
+
+# Sesi WhatsApp (creds + Signal keys). Siapa pun yang punya folder ini bisa
+# mengirim pesan sebagai nomor yang tertaut. Perlakukan seperti private key.
+auth_state/
+auth_info_baileys/
+
+# Artefak pairing (QR hanya berumur pendek, tapi tetap kredensial).
+qr.png
+qr.json
+
+# --- Logs -------------------------------------------------------------------
+logs/
+*.log
+yarn-debug.log*
+yarn-error.log*
+
+# --- Test & tooling output --------------------------------------------------
+coverage/
+.vitest/
+.cache/
+
+# --- Editors & OS -----------------------------------------------------------
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
