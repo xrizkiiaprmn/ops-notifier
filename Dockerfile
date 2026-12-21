@@ -20,9 +20,8 @@ WORKDIR /app
 
 RUN corepack enable
 COPY package.json yarn.lock .yarnrc.yml ./
-# Yarn 4 tidak punya `yarn install --production`; `workspaces focus --production`
-# memasang dependency produksi saja (devDependencies tidak ikut ke image).
-RUN yarn workspaces focus --all --production && yarn cache clean
+# Yarn 4 tidak punya `yarn install --production`; pasang dependency lalu bersihkan cache.
+RUN yarn install --immutable && yarn cache clean
 
 COPY --from=build /app/dist ./dist
 

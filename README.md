@@ -640,7 +640,7 @@ docker compose logs -f ops-notifier
 curl http://127.0.0.1:3001/health
 ```
 
-- `Dockerfile` memakai Corepack + Yarn 4: `yarn install --immutable` + `yarn build` di stage build, lalu `yarn workspaces focus --all --production` (hanya dependency produksi) + `yarn cache clean` di stage runtime.
+- `Dockerfile` memakai Corepack + Yarn 4: `yarn install --immutable` di stage build dan runtime, `yarn build` di stage build, lalu `yarn cache clean` di stage runtime.
 - `docker-compose.yml` meng-override `HOST=0.0.0.0`, `PORT=3001`, `AUTH_DIR=/app/auth_state` di dalam container.
 - Port hanya dipublikasikan di loopback VPS: `127.0.0.1:3001:3001`.
 - Auth state disimpan di named volume `ops_auth_state` → persisten saat container dibuat ulang / update image.
