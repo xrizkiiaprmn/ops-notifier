@@ -142,6 +142,34 @@ describe("loadConfig", () => {
     ).toThrowError(/TELEGRAM_BOT_TOKEN/);
   });
 
+  it("parses DEFAULT_GROUP_JIDS, trims/dedupes and takes precedence over DEFAULT_GROUP_JID", () => {
+    const a = "120363012345678901@g.us";
+    const b = "120363012345678902@g.us";
+    const legacy = "120363012345678903@g.us";
+    const config = loadConfig({
+      API_TOKEN: TOKEN,
+      DEFAULT_GROUP_JIDS: ` ${a} , ${b}, ${a} `,
+      DEFAULT_GROUP_JID: legacy,
+    });
+
+    expect(config.defaultGroupJids).toEqual([a, b]);
+    expect(config.defaultGroupJid).toBeUndefined();
+  });
+
+  it("rejects invalid DEFAULT_GROUP_JIDS entries, empty lists and too many targets", () => {
+    const valid = "120363012345678901@g.us";
+    for (const value of [
+      "not-a-jid",
+      `${valid}, 628123456789@s.whatsapp.net`,
+      " , ",
+      Array.from({ length: 11 }, (_, index) => `1203630123456789${String(index).padStart(2, "0")}@g.us`).join(","),
+    ]) {
+      expect(() => loadConfig({ API_TOKEN: TOKEN, DEFAULT_GROUP_JIDS: value }), value).toThrowError(
+        /DEFAULT_GROUP_JIDS/,
+      );
+    }
+  });
+
   it("rejects out-of-range or non-numeric values", () => {
     const invalid: Array<Record<string, string>> = [
       { PORT: "0" },

@@ -4,6 +4,9 @@ import type { LogLevel } from "./logger.js";
 /** Group JIDs look like `120363012345678901@g.us` (older ones may contain a hyphen). */
 export const GROUP_JID_REGEX = /^[0-9]+(-[0-9]+)?@g\.us$/;
 
+/** Maximum number of group targets accepted by one send request (and DEFAULT_GROUP_JIDS). */
+export const MAX_GROUP_TARGETS = 10;
+
 /** Idempotency window for ticketId + message. */
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -23,6 +26,42 @@ const blankToUndefined = (value: unknown): unknown =>
 const optionalText = z.preprocess(
   blankToUndefined,
   z.string().trim().optional(),
+);
+
+const groupJidListFromEnv = z.preprocess(
+  blankToUndefined,
+  z
+    .string()
+    .trim()
+    .transform((value) => {
+      const seen = new Set<string>();
+      const targets: string[] = [];
+      for (const part of value.split(',')) {
+        const jid = part.trim();
+        if (jid && !seen.has(jid)) {
+          seen.add(jid);
+          targets.push(jid);
+        }
+      }
+      return targets;
+    })
+    .pipe(
+      z
+        .array(
+          z
+            .string()
+            .regex(
+              GROUP_JID_REGEX,
+              "DEFAULT_GROUP_JIDS must be a comma-separated list of WhatsApp group JIDs ending in @g.us",
+            ),
+        )
+        .min(1, "DEFAULT_GROUP_JIDS must contain at least one group JID")
+        .max(
+          MAX_GROUP_TARGETS,
+          `DEFAULT_GROUP_JIDS must contain at most ${MAX_GROUP_TARGETS} group JIDs`,
+        ),
+    )
+    .optional(),
 );
 
 const intFromEnv = (min: number, max: number, fallback: number) =>
@@ -73,6 +112,7 @@ const envSchema = z
         )
         .optional(),
     ),
+    DEFAULT_GROUP_JIDS: groupJidListFromEnv,
     SEND_TIMEOUT_MS: intFromEnv(1_000, 120_000, 15_000),
     MIN_GAP_MS: intFromEnv(0, 60_000, 1_500),
     MAX_RETRIES: intFromEnv(0, 5, 2),
@@ -123,6 +163,8 @@ export interface AppConfig {
   port: number;
   authDir: string;
   defaultGroupJid?: string;
+  /** Multiple default targets when DEFAULT_GROUP_JIDS is set (takes precedence over DEFAULT_GROUP_JID). */
+  defaultGroupJids?: string[];
   sendTimeoutMs: number;
   minGapMs: number;
   maxRetries: number;
@@ -170,7 +212,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     trustProxy: e.TRUST_PROXY,
     logLevel: e.LOG_LEVEL,
   };
-  if (e.DEFAULT_GROUP_JID !== undefined) {
+  if (e.DEFAULT_GROUP_JIDS !== undefined) {
+    config.defaultGroupJids = e.DEFAULT_GROUP_JIDS;
+  } else if (e.DEFAULT_GROUP_JID !== undefined) {
     config.defaultGroupJid = e.DEFAULT_GROUP_JID;
   }
   return config;

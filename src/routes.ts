@@ -3,7 +3,7 @@ import { Router, type NextFunction, type Request, type RequestHandler, type Resp
 import { rateLimit } from 'express-rate-limit';
 import type { Logger } from 'pino';
 import { z } from 'zod';
-import { GROUP_JID_REGEX, type AppConfig } from './config.js';
+import { GROUP_JID_REGEX, MAX_GROUP_TARGETS, type AppConfig } from './config.js';
 import { describeError } from './errors.js';
 import type { GroupInfo, NotificationSender, QrInfo, SendRequestInput, ServiceStatus } from './types.js';
 
@@ -94,15 +94,41 @@ const buttonSchema = z.object({
     }, INVALID_BUTTON_URL_MESSAGE),
 });
 
+const groupJidSchema = z
+  .string()
+  .trim()
+  .regex(GROUP_JID_REGEX, 'to must be a WhatsApp group JID (for example 120363012345678901@g.us)');
+
+const toSchema = z.preprocess(
+  blankToUndefined,
+  z
+    .union([
+      groupJidSchema,
+      z
+        .array(groupJidSchema)
+        .min(1, 'to must contain at least one WhatsApp group JID')
+        .max(MAX_GROUP_TARGETS, `to must contain at most ${MAX_GROUP_TARGETS} group JIDs`)
+        .refine((targets) => new Set(targets).size === targets.length, {
+          message: 'to must not contain duplicate group JIDs',
+        }),
+    ])
+    .optional(),
+);
+
+const channelSchema = z.preprocess(
+  (value) => {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      return trimmed === '' ? undefined : trimmed;
+    }
+    return value;
+  },
+  z.enum(['whatsapp', 'telegram', 'both']).optional(),
+);
+
 export const sendBodySchema = z.object({
-  to: z.preprocess(
-    blankToUndefined,
-    z
-      .string()
-      .trim()
-      .regex(GROUP_JID_REGEX, 'to must be a WhatsApp group JID (for example 120363012345678901@g.us)')
-      .optional(),
-  ),
+  channel: channelSchema,
+  to: toSchema,
   message: z
     .string()
     .min(1, 'message is required')
@@ -181,10 +207,38 @@ export function createApiRouter(deps: RoutesDeps): Router {
       return;
     }
 
-    const to = parsed.data.to ?? config.defaultGroupJid;
-    // In TELEGRAM_ONLY mode WhatsApp (and therefore a group JID) is not needed:
-    // every notification goes straight to Telegram. Otherwise a target group is required.
-    if (!config.telegramOnly && !to) {
+    const channel = parsed.data.channel ?? 'both';
+
+    // In TELEGRAM_ONLY mode WhatsApp is disabled entirely; asking for it
+    // explicitly is a client error rather than a silent Telegram send.
+    if (config.telegramOnly && channel === 'whatsapp') {
+      res.status(400).json({
+        error: 'invalid_request',
+        issues: [
+          {
+            path: 'channel',
+            message: 'channel "whatsapp" is not available when TELEGRAM_ONLY=true',
+          },
+        ],
+      });
+      return;
+    }
+
+    const needsWhatsAppTargets = !config.telegramOnly && channel !== 'telegram';
+    let resolvedTargets: string[] = [];
+    if (needsWhatsAppTargets) {
+      if (parsed.data.to !== undefined) {
+        resolvedTargets = Array.isArray(parsed.data.to) ? parsed.data.to : [parsed.data.to];
+      } else if (config.defaultGroupJids !== undefined) {
+        resolvedTargets = [...config.defaultGroupJids];
+      } else if (config.defaultGroupJid !== undefined) {
+        resolvedTargets = [config.defaultGroupJid];
+      }
+    }
+
+    // WhatsApp targets are only required for channel "whatsapp"/"both" in
+    // WhatsApp mode. Telegram-only routing never needs `to`.
+    if (needsWhatsAppTargets && resolvedTargets.length === 0) {
       res.status(400).json({
         error: 'invalid_request',
         issues: [{ path: 'to', message: 'to is empty and DEFAULT_GROUP_JID is not configured' }],
@@ -193,7 +247,9 @@ export function createApiRouter(deps: RoutesDeps): Router {
     }
 
     const input: SendRequestInput = { message: parsed.data.message };
-    if (to !== undefined) input.to = to;
+    if (parsed.data.channel !== undefined) input.channel = parsed.data.channel;
+    if (resolvedTargets.length === 1) input.to = resolvedTargets[0];
+    else if (resolvedTargets.length > 1) input.to = resolvedTargets;
     if (parsed.data.ticketId !== undefined) input.ticketId = parsed.data.ticketId;
     // Normalized positive integer; omitted entirely when not provided.
     if (parsed.data.threadId !== undefined) input.threadId = parsed.data.threadId;

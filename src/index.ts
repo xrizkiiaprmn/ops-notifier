@@ -120,7 +120,9 @@ async function main(): Promise<void> {
         host: config.host,
         port: config.port,
         mode: config.telegramOnly ? 'telegram_only' : 'whatsapp',
-        defaultGroupConfigured: config.defaultGroupJid !== undefined,
+        defaultGroupConfigured:
+          config.defaultGroupJid !== undefined || (config.defaultGroupJids?.length ?? 0) > 0,
+        defaultGroupCount: config.defaultGroupJids?.length ?? (config.defaultGroupJid ? 1 : 0),
         telegramEnabled: telegram.enabled,
         sendTimeoutMs: config.sendTimeoutMs,
         minGapMs: config.minGapMs,

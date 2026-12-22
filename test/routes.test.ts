@@ -162,6 +162,147 @@ describe('POST /send', () => {
     expect(sendService.inputs).toEqual([{ to: GROUP, message, ticketId: 'T-55' }]);
   });
 
+  it('accepts an explicit array of group JIDs and forwards it as an array', async () => {
+    const otherGroup = '120363099999999999@g.us';
+    const { baseUrl, sendService } = await startApp({ defaultGroupJid: GROUP });
+    sendService.outcome = {
+      httpStatus: 200,
+      body: {
+        status: 'sent',
+        channel: 'whatsapp',
+        results: [
+          { to: GROUP, status: 'sent', channel: 'whatsapp', messageId: 'MSG-1', sentAt: '2026-01-15T08:00:00.000Z' },
+          { to: otherGroup, status: 'sent', channel: 'whatsapp', messageId: 'MSG-2', sentAt: '2026-01-15T08:00:00.000Z' },
+        ],
+      },
+    };
+
+    const res = await postJson(baseUrl, '/send', { to: [GROUP, otherGroup], message: 'tes' });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(sendService.outcome.body);
+    expect(sendService.inputs).toEqual([{ to: [GROUP, otherGroup], message: 'tes' }]);
+  });
+
+  it('uses DEFAULT_GROUP_JIDS (array) when "to" is omitted and keeps single-item arrays as string', async () => {
+    const otherGroup = '120363099999999999@g.us';
+    const multi = await startApp({ defaultGroupJids: [GROUP, otherGroup] });
+    let res = await postJson(multi.baseUrl, '/send', { message: 'tes' });
+    expect(res.status).toBe(200);
+    expect(multi.sendService.inputs).toEqual([{ to: [GROUP, otherGroup], message: 'tes' }]);
+
+    const single = await startApp({ defaultGroupJid: GROUP });
+    res = await postJson(single.baseUrl, '/send', { to: [GROUP], message: 'tes' });
+    expect(res.status).toBe(200);
+    expect(single.sendService.inputs).toEqual([{ to: GROUP, message: 'tes' }]);
+  });
+
+  it('rejects invalid "to" arrays with 400 and never calls the send service', async () => {
+    const { baseUrl, sendService } = await startApp({ defaultGroupJid: GROUP });
+    const otherGroup = '120363099999999999@g.us';
+    const invalidArrays: unknown[] = [
+      [],
+      [GROUP, GROUP],
+      [GROUP, 'not-a-jid'],
+      [GROUP, '628123456789@s.whatsapp.net'],
+      Array.from({ length: 11 }, (_, index) => `1203630123456789${String(index).padStart(2, '0')}@g.us`),
+    ];
+
+    for (const to of invalidArrays) {
+      const res = await postJson(baseUrl, '/send', { to, message: 'tes' });
+      expect(res.status, JSON.stringify(to)).toBe(400);
+      const payload = (await res.json()) as { error: string; issues: Array<{ path: string }> };
+      expect(payload.error).toBe('invalid_request');
+      expect(payload.issues[0]!.path).toMatch(/^to/);
+    }
+    expect(sendService.inputs).toHaveLength(0);
+  });
+
+  it('passes through multi-target 207 partial responses', async () => {
+    const { baseUrl, sendService } = await startApp({ defaultGroupJid: GROUP });
+    const body: SendOutcome['body'] = {
+      status: 'partial',
+      channel: 'whatsapp',
+      fallback: 'telegram_sent',
+      results: [
+        { to: GROUP, status: 'sent', channel: 'whatsapp', messageId: 'MSG-1', sentAt: '2026-01-15T08:00:00.000Z' },
+        {
+          to: '120363099999999999@g.us',
+          status: 'failed',
+          error: 'send_error',
+          fallback: 'telegram_sent',
+        },
+      ],
+    };
+    sendService.outcome = { httpStatus: 207, body };
+
+    const res = await postJson(baseUrl, '/send', { to: [GROUP, '120363099999999999@g.us'], message: 'tes' });
+
+    expect(res.status).toBe(207);
+    expect(await res.json()).toEqual(body);
+  });
+
+  it('forwards explicit channel values and validates invalid channel', async () => {
+    const { baseUrl, sendService } = await startApp({ defaultGroupJid: GROUP });
+
+    let res = await postJson(baseUrl, '/send', { message: 'tes', channel: 'both' });
+    expect(res.status).toBe(200);
+    expect(sendService.inputs[0]).toEqual({ to: GROUP, message: 'tes', channel: 'both' });
+
+    res = await postJson(baseUrl, '/send', { message: 'tes', channel: 'whatsapp' });
+    expect(res.status).toBe(200);
+    expect(sendService.inputs[1]).toEqual({ to: GROUP, message: 'tes', channel: 'whatsapp' });
+
+    res = await postJson(baseUrl, '/send', { message: 'tes', channel: '' });
+    expect(res.status).toBe(200);
+    expect(sendService.inputs[2]).toEqual({ to: GROUP, message: 'tes' });
+    expect(sendService.inputs[2]).not.toHaveProperty('channel');
+
+    const before = sendService.inputs.length;
+    res = await postJson(baseUrl, '/send', { message: 'tes', channel: 'sms' });
+    expect(res.status).toBe(400);
+    const payload = (await res.json()) as { error: string; issues: Array<{ path: string }> };
+    expect(payload.error).toBe('invalid_request');
+    expect(payload.issues.some((issue) => issue.path === 'channel')).toBe(true);
+    expect(sendService.inputs).toHaveLength(before);
+  });
+
+  it('channel="telegram" does not require "to" and forwards threadId/button without whatsapp targets', async () => {
+    const { baseUrl, sendService } = await startApp();
+    const button = { text: 'Lihat Tiket', url: 'https://ops.example.com/tickets/T-1' };
+    sendService.outcome = {
+      httpStatus: 200,
+      body: { status: 'sent', channel: 'telegram', messageId: 'TG-1', sentAt: '2026-01-15T08:00:00.000Z' },
+    };
+
+    const res = await postJson(baseUrl, '/send', {
+      message: 'tes telegram',
+      ticketId: 'T-1',
+      channel: 'telegram',
+      threadId: '123',
+      button,
+    });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(sendService.outcome.body);
+    expect(sendService.inputs).toEqual([
+      { message: 'tes telegram', ticketId: 'T-1', channel: 'telegram', threadId: 123, button },
+    ]);
+    expect(sendService.inputs[0]).not.toHaveProperty('to');
+  });
+
+  it('channel="whatsapp" still requires "to" in WhatsApp mode when no default is configured', async () => {
+    const { baseUrl, sendService } = await startApp();
+
+    const res = await postJson(baseUrl, '/send', { message: 'tes', channel: 'whatsapp' });
+
+    expect(res.status).toBe(400);
+    const payload = (await res.json()) as { error: string; issues: Array<{ path: string }> };
+    expect(payload.error).toBe('invalid_request');
+    expect(payload.issues[0]!.path).toBe('to');
+    expect(sendService.inputs).toHaveLength(0);
+  });
+
   it('accepts an explicit group JID in "to" (overriding the default)', async () => {
     const otherGroup = '120363099999999999@g.us';
     const { baseUrl, sendService } = await startApp({ defaultGroupJid: GROUP });
@@ -431,6 +572,47 @@ describe('TELEGRAM_ONLY mode', () => {
     res = await postJson(baseUrl, '/send', { message: 'tes' });
     expect(res.status).toBe(502);
     expect(await res.json()).toEqual(sendService.outcome.body);
+  });
+
+  it('rejects channel="whatsapp" in TELEGRAM_ONLY mode and accepts telegram/both', async () => {
+    const { baseUrl, sendService, whatsapp } = await startApp({ telegramOnly: true });
+    whatsapp.status = 'telegram_only';
+    sendService.outcome = {
+      httpStatus: 200,
+      body: { status: 'sent', channel: 'telegram', messageId: '55', sentAt: '2026-01-15T08:00:00.000Z' },
+    };
+
+    let res = await postJson(baseUrl, '/send', {
+      message: 'tes',
+      ticketId: 'T-1',
+      channel: 'whatsapp',
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      error: 'invalid_request',
+      issues: [
+        {
+          path: 'channel',
+          message: 'channel "whatsapp" is not available when TELEGRAM_ONLY=true',
+        },
+      ],
+    });
+    expect(sendService.inputs).toHaveLength(0);
+
+    res = await postJson(baseUrl, '/send', { message: 'tes', channel: 'telegram', threadId: 12 });
+    expect(res.status).toBe(200);
+    expect(sendService.inputs[0]).toEqual({ message: 'tes', channel: 'telegram', threadId: 12 });
+    expect(sendService.inputs[0]).not.toHaveProperty('to');
+
+    res = await postJson(baseUrl, '/send', { message: 'tes', channel: 'both' });
+    expect(res.status).toBe(200);
+    expect(sendService.inputs[1]).toEqual({ message: 'tes', channel: 'both' });
+    expect(sendService.inputs[1]).not.toHaveProperty('to');
+
+    res = await postJson(baseUrl, '/send', { message: 'tes', channel: 'sms' });
+    expect(res.status).toBe(400);
+    const payload = (await res.json()) as { issues: Array<{ path: string }> };
+    expect(payload.issues.some((issue) => issue.path === 'channel')).toBe(true);
   });
 
   it('reports status telegram_only and disables the WhatsApp-only endpoints', async () => {

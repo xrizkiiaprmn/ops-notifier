@@ -1,11 +1,13 @@
 # ops-notifier
 
-Service Node.js kecil (Express + [Baileys](https://baileys.wiki) `@whiskeysockets/baileys` **7.2.4**) untuk mengirim notifikasi tiket dari web ticketing (Next.js) ke **Telegram** (mode Telegram-only, mendukung topic/thread) dan/atau **satu grup WhatsApp teknisi** (dengan fallback Telegram opsional).
+Service Node.js kecil (Express + [Baileys](https://baileys.wiki) `@whiskeysockets/baileys` **7.2.4**) untuk mengirim notifikasi tiket dari web ticketing (Next.js) ke **Telegram** (mode Telegram-only, mendukung topic/thread) dan/atau **grup WhatsApp teknisi** (1–10 target per request lewat `to` array/`DEFAULT_GROUP_JIDS`; dengan mirror/fallback Telegram opsional serta routing `channel`).
 
 - **Realtime & sinkron** — tidak ada antrean/DB/Redis. `POST /send` baru menjawab setelah WhatsApp mengonfirmasi (ACK server) atau gagal/timeout.
-- **Aman dari burst** — request diproses berurutan (mutex), ada `MIN_GAP_MS`, presence `composing` 1–2 detik, retry cepat terbatas, dan idempotency `ticketId + pesan` selama 24 jam.
+- **Satu atau beberapa target grup** — `to` menerima satu JID atau array JID (maks. 10), atau default via `DEFAULT_GROUP_JIDS`. Semua target diproses berurutan dalam satu request (tetap kena mutex, `MIN_GAP_MS`, dan budget `SEND_TIMEOUT_MS`), dengan response `results[]` per target.
+- **Routing channel eksplisit** — field opsional `channel: "whatsapp" | "telegram" | "both"` (default `"both"`, kompatibel mundur). Di mode WhatsApp: `"whatsapp"` hanya WhatsApp (tanpa Telegram), `"telegram"` hanya Telegram (tanpa `to`/fase WhatsApp), `"both"` = WhatsApp + mirror/fallback Telegram. Di mode Telegram-only `"whatsapp"` ditolak `400`; channel `"telegram"` tanpa kredensial Telegram → `503 telegram_disabled`.
+- **Aman dari burst** — request diproses berurutan (mutex), ada `MIN_GAP_MS`, presence `composing` 1–2 detik, retry cepat terbatas, dan idempotency `ticketId + pesan + target` selama 24 jam.
 - **Hasil selalu jelas** — sukses `200 {status:"sent"}`; gagal `502/503/504 {status:"failed", error, fallback}`. Kegagalan WhatsApp tidak pernah disamarkan sebagai sukses.
-- **Fallback Telegram opsional** — pesan yang sama dikirim ke `TELEGRAM_CHAT_ID` saat WhatsApp gagal; peringatan sistem dikirim saat butuh pairing / logged out.
+- **Telegram mirror/log + fallback opsional** — di mode WhatsApp (`TELEGRAM_ONLY=false`), jika `TELEGRAM_BOT_TOKEN` dan `TELEGRAM_CHAT_ID` diisi maka **setiap** notifikasi dikirim ke WhatsApp **dan** pesan yang sama di-mirror/di-log ke Telegram (sekali per request; `threadId`/`button` ikut ke Telegram), dengan idempotency mirror 24 jam. Jika WhatsApp gagal, Telegram tetap menerima pesan (`fallback`). Peringatan sistem dikirim saat butuh pairing / logged out.
 - **Mode Telegram-only** (`TELEGRAM_ONLY=true`) — WhatsApp dinonaktifkan total (tanpa socket, QR, atau `auth_state`); semua notifikasi dikirim langsung ke Telegram. Cocok saat JID grup WhatsApp belum ada / belum siap pairing.
 - **Satu proses** — jalan terus-menerus di VPS dengan PM2 atau Docker.
 
@@ -38,7 +40,7 @@ Service Node.js kecil (Express + [Baileys](https://baileys.wiki) `@whiskeysocket
 Next.js ──POST /send──▶ Express (Bearer auth, rate limit, zod)
                            │
                            ▼
-                    Idempotency check (ticketId + SHA-256 pesan, TTL 24 jam)
+                    Idempotency check (ticketId + SHA-256 pesan [+ JID target], TTL 24 jam)
                            │ belum ada
                            ▼
                     Mutex FIFO (menunggu giliran, maks. sampai deadline request)
@@ -129,11 +131,12 @@ openssl rand -hex 32
 | `PORT`                 | tidak | `3001`         | Port HTTP.                                                                   |
 | `AUTH_DIR`             | tidak | `./auth_state` | Folder multi-file auth state Baileys. Harus persisten (volume).              |
 | `DEFAULT_GROUP_JID`    | tidak | —              | JID grup tujuan default (`...@g.us`). Boleh kosong bila `to` selalu dikirim. |
+| `DEFAULT_GROUP_JIDS`   | tidak | —              | Beberapa JID grup default dipisah koma (maks. 10). Jika diisi, **menggantikan** `DEFAULT_GROUP_JID`. |
 | `SEND_TIMEOUT_MS`      | tidak | `15000`        | Batas total satu request `/send` (antre + gap + composing + retry + ACK).    |
 | `MIN_GAP_MS`           | tidak | `1500`         | Jeda minimal sejak percobaan kirim sebelumnya selesai.                       |
 | `MAX_RETRIES`          | tidak | `2`            | Retry cepat maksimal setelah percobaan pertama (0–5).                        |
 | `TELEGRAM_BOT_TOKEN`   | tidak | —              | Token bot dari @BotFather. Harus diisi bersama `TELEGRAM_CHAT_ID`.           |
-| `TELEGRAM_CHAT_ID`     | tidak | —              | ID chat/grup admin penerima fallback & alert.                                |
+| `TELEGRAM_CHAT_ID`     | tidak | —              | ID chat/grup admin penerima mirror/log + fallback (mode WhatsApp) & alert.  |
 | `TELEGRAM_ONLY`        | tidak | `false`        | `true` = WhatsApp dinonaktifkan total, Telegram jadi channel utama. Wajib isi kedua variabel Telegram di atas. Lihat [Mode Telegram-only](#mode-telegram-only). |
 | `LOG_LEVEL`            | tidak | `info`         | `fatal \| error \| warn \| info \| debug \| silent`.                         |
 | `RATE_LIMIT_WINDOW_MS` | tidak | `60000`        | Jendela rate limit per IP (endpoint selain `/health`).                       |
@@ -296,8 +299,9 @@ Body JSON:
 | ---------- | ------ | ----- | --------------------------------------------------------------------------------------------- |
 | `message`  | string | ya    | Teks pesan (1–65.536 karakter, tidak boleh kosong/spasi saja).                                |
 | `ticketId` | string | tidak | ID tiket (maks. 128, tanpa karakter kontrol). Jika diisi, dipakai untuk idempotency 24 jam.    |
-| `threadId` | integer \| string digit | tidak | **Opsional (mode Telegram-only):** ID topic/thread Telegram (integer positif atau string digit positif, mis. `12345` / `"12345"`). Kosong/`null` = tidak mengirim `message_thread_id` (perilaku lama). Nilai tidak valid → `400`. Ikut menjadi komponen key idempotency. Detail: [`docs/API.md` §4.8](docs/API.md#48-mengirim-ke-topicthread-telegram-threadid). |
-| `to`       | string | tidak | JID grup (`...@g.us`). Jika kosong dipakai `DEFAULT_GROUP_JID`. Hanya JID grup yang diterima. Tidak diperlukan (diabaikan) saat `TELEGRAM_ONLY=true`. |
+| `threadId` | integer \| string digit | tidak | **Opsional:** ID topic/thread Telegram (integer positif atau string digit positif, mis. `12345` / `"12345"`). Kosong/`null` = tidak mengirim `message_thread_id` (perilaku lama). Nilai tidak valid → `400`. Dipakai untuk pengiriman Telegram (mode Telegram-only maupun mirror Telegram di mode WhatsApp); pengiriman WhatsApp mengabaikannya. Detail: [`docs/API.md` §4.8](docs/API.md#48-mengirim-ke-topicthread-telegram-threadid). |
+| `channel`  | `"whatsapp"` \| `"telegram"` \| `"both"` | tidak | Routing channel, default `"both"` (perilaku lama). Mode WhatsApp: `"whatsapp"` hanya WhatsApp (tanpa Telegram, `fallback:"disabled"`), `"telegram"` hanya Telegram (tanpa `to`/WhatsApp; kredensial kosong → `503 telegram_disabled`), `"both"` = WhatsApp + mirror/fallback Telegram. Mode Telegram-only: kosong/`"telegram"`/`"both"` = Telegram; `"whatsapp"` → `400`. |
+| `to`       | string \| string[] | tidak | Satu JID grup (`...@g.us`) atau array 1–10 JID grup unik. Jika kosong dipakai `DEFAULT_GROUP_JIDS` (atau `DEFAULT_GROUP_JID`). Hanya JID grup yang diterima. Tidak diperlukan/diabaikan untuk mode Telegram-only atau `channel:"telegram"`. Array duplikat / kosong / >10 / ada JID invalid → `400`. |
 
 **Sukses — HTTP 200**
 
@@ -316,6 +320,16 @@ curl -s -X POST http://127.0.0.1:3001/send \
   "sentAt": "2026-12-21T04:15:02.418Z"
 }
 ```
+
+Jika `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` diisi di mode WhatsApp, pesan juga di-mirror/di-log ke Telegram dan response sukses menyertakan `"telegram": "sent" | "duplicate" | "failed"` (contoh: `"telegram": "sent"`) — hanya untuk `channel:"both"`/default. Jika kredensial Telegram kosong, field `telegram` tidak ada. Jika mirror Telegram gagal, WhatsApp tetap sukses (`status: "sent"`, `telegram: "failed"`).
+
+**Routing channel (`channel`, opsional, default `"both"`):**
+
+- `channel:"whatsapp"` (mode WhatsApp): hanya WhatsApp (1..10 target); tetap memakai mutex/`MIN_GAP_MS`/idempotency per JID; **tidak** menjalankan Telegram mirror/fallback; response sukses tanpa field `telegram`; kegagalan `fallback:"disabled"`.
+- `channel:"telegram"` (mode WhatsApp): hanya Telegram, skip seluruh fase WhatsApp/tidak butuh `to`; memakai `threadId`/`button`, retry internal Telegram, dan key idempotency Telegram yang sama dengan mirror `"both"` (replay tidak mengirim dobel). Sukses: `200 {status:"sent",channel:"telegram",messageId,sentAt,duplicate?}`; gagal: `502/504 {status:"failed",error,fallback:"telegram_failed"}`; kredensial Telegram kosong: `503 {status:"failed",error:"telegram_disabled",fallback:"disabled"}`.
+- `channel:"both"`/tidak dikirim: perilaku lama (WhatsApp + mirror/fallback Telegram).
+- Mode `TELEGRAM_ONLY=true`: channel kosong/`"telegram"`/`"both"` = Telegram; `channel:"whatsapp"` → `400 invalid_request` issue path `channel`.
+- `threadId`/`button` hanya memengaruhi Telegram (channel `telegram` maupun mirror `both`); `to` hanya untuk WhatsApp (channel `whatsapp`/`both`).
 
 **Duplikat (ticketId + isi pesan sama sudah sukses dalam 24 jam) — HTTP 200**
 
@@ -346,6 +360,51 @@ Pesan **tidak dikirim ulang**; response sukses sebelumnya dikembalikan dengan `d
 | `504` | `send_timeout`          | `SEND_TIMEOUT_MS` habis saat antre, menunggu ACK, atau jatah retry tidak cukup              | idem                                               |
 
 `fallback` selalu menunjukkan hasil Telegram: `telegram_sent` (terkirim), `telegram_failed` (gagal), `disabled` (Telegram tidak dikonfigurasi). **Status tetap `failed`** untuk channel WhatsApp.
+
+**Multi-target WhatsApp (`to` array / `DEFAULT_GROUP_JIDS`)** — jika target efektif lebih dari satu, response memakai bentuk `results[]`. Target diproses **berurutan** dalam satu request (bukan paralel) memakai mutex & `MIN_GAP_MS` yang sama; budget `SEND_TIMEOUT_MS` dipakai bersama. Idempotency disimpan **per target** (`ticketId + pesan + JID`), sehingga pesan/tiket yang sama ke grup berbeda tetap terkirim, dan retry setelah sukses parsial hanya mengirim ke target yang belum sukses.
+
+```bash
+curl -s -X POST "$WA_URL/send" -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"to":["120363012345678901@g.us","120363098765432109@g.us"],"ticketId":"T-1042","message":"Tiket baru #1042"}'
+```
+
+```jsonc
+// Semua target sukses — HTTP 200 (tambahan "telegram":"sent" bila Telegram dikonfigurasi)
+{
+  "status": "sent",
+  "channel": "whatsapp",
+  "telegram": "sent",
+  "results": [
+    { "to": "120363012345678901@g.us", "status": "sent", "channel": "whatsapp", "messageId": "MSG-A", "sentAt": "..." },
+    { "to": "120363098765432109@g.us", "status": "sent", "channel": "whatsapp", "messageId": "MSG-B", "sentAt": "..." }
+  ]
+}
+
+// Sebagian sukses, sebagian gagal — HTTP 207 (fallback Telegram dikirim SEKALI per request)
+{
+  "status": "partial",
+  "channel": "whatsapp",
+  "fallback": "telegram_sent",
+  "results": [
+    { "to": "120363012345678901@g.us", "status": "sent", "channel": "whatsapp", "messageId": "MSG-A", "sentAt": "..." },
+    { "to": "120363098765432109@g.us", "status": "failed", "error": "send_error", "fallback": "telegram_sent" }
+  ]
+}
+
+// Semua target gagal — HTTP 502/503/504 (error mengikuti prioritas send_timeout > send_error > whatsapp_disconnected)
+{
+  "status": "failed",
+  "channel": "whatsapp",
+  "error": "send_timeout",
+  "fallback": "telegram_sent",
+  "results": [
+    { "to": "120363012345678901@g.us", "status": "failed", "error": "send_timeout", "fallback": "telegram_sent" },
+    { "to": "120363098765432109@g.us", "status": "failed", "error": "send_timeout", "fallback": "telegram_sent" }
+  ]
+}
+```
+
+Response duplikat multi-target tetap `200` dengan `status: "sent"`; tiap item di `results` yang berasal dari cache punya `duplicate: true`. Jika target efektif hanya **satu** (termasuk `to:["satu-jid"]`), bentuk response tetap sama persis dengan kontrak lama di atas (**tanpa** `results`). `to` yang eksplisit selalu menggantikan `DEFAULT_GROUP_JID(S)`. Multi-target ini fitur mode WhatsApp; di `TELEGRAM_ONLY=true`, `to` tetap diabaikan dan Telegram tetap satu chat + satu `threadId` per request.
 
 **Mode `TELEGRAM_ONLY=true`** — tidak ada percobaan ke WhatsApp sama sekali; Telegram adalah channel utama:
 
@@ -510,13 +569,16 @@ curl -s http://127.0.0.1:3001/health
 
 ---
 
-## Fallback Telegram
+## Fallback Telegram (dan mirror/log di mode WhatsApp)
 
-Aktif hanya jika `TELEGRAM_BOT_TOKEN` **dan** `TELEGRAM_CHAT_ID` diisi.
+Aktif hanya jika `TELEGRAM_BOT_TOKEN` **dan** `TELEGRAM_CHAT_ID` diisi. Jika kosong keduanya, mode WhatsApp berjalan tanpa Telegram (`fallback: "disabled"`).
 
-- Saat WhatsApp gagal (setelah retry) atau sedang tidak `connected`, teks `message` yang sama dikirim via Bot API `sendMessage` ke `TELEGRAM_CHAT_ID` (dipotong menjadi 4.096 karakter bila lebih panjang). Response API tetap `status: "failed"` dengan `fallback: "telegram_sent" | "telegram_failed"`.
+- **Mode WhatsApp (`TELEGRAM_ONLY=false`) — Telegram ON bersamaan dengan WhatsApp:** setiap `POST /send` mengirim ke grup WhatsApp dan **juga** mengirim teks `message` yang sama ke `TELEGRAM_CHAT_ID` (dipotong menjadi 4.096 karakter bila lebih panjang), **sekali per request** (bukan per target multi-target). `threadId`/`button` diteruskan ke pengiriman Telegram mirror ini, dan mirror punya idempotency sendiri selama 24 jam (`ticketId + pesan + threadId + button`).
+  - Jika WhatsApp sukses: response tetap `200` dan menyertakan field `telegram: "sent" | "duplicate" | "failed"` (field tidak ada bila kredensial Telegram kosong). Jika mirror Telegram gagal, WhatsApp tetap dianggap terkirim (`status: "sent"`, `telegram: "failed"`); replay payload yang sama akan mengulang mirror tanpa mengirim ulang WhatsApp.
+  - Jika WhatsApp gagal (setelah retry) atau sedang tidak `connected`: Telegram tetap menerima pesan (fallback); response tetap `status: "failed"` dengan `fallback: "telegram_sent" | "telegram_failed" | "disabled"` (atau `207 partial` untuk multi-target).
+  - Timeout request Telegram mirror/fallback 5 detik (satu percobaan, tanpa retry internal).
 - Saat status berubah menjadi `needs_qr` atau `logged_out`, dikirim peringatan sistem ke chat yang sama. Alert di-dedupe: QR yang berganti tiap 20 detik atau reconnect berulang tidak akan spam; alert dikirim sekali sampai koneksi kembali `connected`.
-- Timeout request Telegram 5 detik.
+- Di mode Telegram-only (`TELEGRAM_ONLY=true`), Telegram adalah channel utama (bukan mirror) dengan retry internal sendiri; lihat bagian berikut.
 
 Menyiapkan bot:
 
@@ -598,13 +660,14 @@ Unit test (vitest, tanpa jaringan, WhatsApp di-mock):
   - kegagalan tidak di-cache; retry retryable dengan jeda, berhenti di `MAX_RETRIES`, NACK permanen tidak di-retry;
   - timeout ACK → `504 send_timeout` + fallback; retry berhenti saat sisa waktu tidak cukup → `504`; antrean yang terlalu lama → `504` tanpa mengirim;
   - status tidak `connected` → langsung `503 whatsapp_disconnected` tanpa menunggu;
-  - request bersamaan diproses berurutan dengan jeda `MIN_GAP_MS`.
+  - request bersamaan diproses berurutan dengan jeda `MIN_GAP_MS`;
+  - multi-target: pengiriman berurutan dengan gap antar target, idempotency per JID, replay semua target `duplicate: true`, parsial `207` + fallback sekali, gagal semua `502` + fallback sekali, budget habis di tengah batch → target sisa `send_timeout`, dan disconnected gagal cepat tanpa mengirim.
 - `test/whatsapp-ack.test.ts` — konfirmasi ACK server dengan socket palsu: ACK yang cocok, ACK yang datang sebelum `sendMessage()` selesai, NACK (`error` di ACK) tidak di-retry, timeout, koneksi putus sebelum ACK, pemetaan error 4xx/408.
 - `test/whatsapp-policy.test.ts` — policy reconnect (515 langsung, 401/403/411/440 berhenti, backoff 1s→30s, QR habis saat pairing tetap retry) dan teks alert sistem.
 - `test/telegram-only.test.ts` — mode `TELEGRAM_ONLY`: sukses `channel:"telegram"`, idempotency (berurutan, bersamaan, gagal tidak di-cache), retry & timeout dengan jam virtual, error permanen tidak di-retry, serialisasi + `MIN_GAP_MS`, serta `threadId` (forwarding, replay per topic, topic berbeda = key berbeda, log berisi `threadId` tanpa isi pesan).
 - `test/thread-id.test.ts` — test full-stack HTTP → sender → Telegram (fetch palsu) untuk `threadId`: tanpa `threadId` tidak ada `message_thread_id`, integer & string digit, nilai invalid → `400`, replay → `duplicate: true` tanpa panggilan kedua, topic berbeda → keduanya terkirim, idempotency tanpa `threadId` tetap jalan, error topic Telegram → `502 send_error` tanpa retry.
 - `test/routes.test.ts` — `/health` publik, Bearer auth (401), validasi zod (400) termasuk `threadId` (integer/string digit/`null`/kosong/invalid), JSON rusak, pass-through 502/503/504, `/qr` hanya saat `needs_qr`, `/groups`, rate limit 429, 404, serta mode `TELEGRAM_ONLY` (tanpa `to`, `/status`, `/qr`, `/groups`).
-- `test/config.test.ts`, `test/telegram.test.ts` — validasi env (termasuk `TELEGRAM_ONLY`), perilaku Telegram untuk `sendFallback`, `sendPrimary` (message_id, klasifikasi retryable, batas timeout, `message_thread_id` hanya saat `threadId` ada), dan truncation.
+- `test/config.test.ts`, `test/telegram.test.ts` — validasi env (termasuk `TELEGRAM_ONLY`, `DEFAULT_GROUP_JIDS`), perilaku Telegram untuk `sendFallback`, `sendPrimary` (message_id, klasifikasi retryable, batas timeout, `message_thread_id` hanya saat `threadId` ada), dan truncation.
 
 ---
 
@@ -717,17 +780,21 @@ Poin penting di klien contoh:
    - ACK dengan `error` (NACK) → `send_error` **tidak di-retry** (mengulang pesan yang ditolak server cenderung ditolak lagi dan memperburuk kesehatan akun);
    - koneksi putus sebelum ACK → `whatsapp_disconnected`.
      Jika Baileys di-upgrade dan nama event berubah, sesuaikan konstanta `MESSAGE_ACK_EVENT` di `src/whatsapp.ts`.
-5. **`SEND_TIMEOUT_MS` adalah anggaran total request, dihitung sejak request masuk.** Termasuk menunggu mutex, sisa `MIN_GAP_MS`, composing 1–2 detik, retry, dan menunggu ACK. Jika sisa waktu tidak cukup untuk jeda retry + percobaan berikutnya (minimal 500 ms), loop berhenti dan hasilnya `504 send_timeout` (bukan `502 send_error`). Fallback Telegram berjalan setelah fase WhatsApp dan punya timeout sendiri 5 detik → response terburuk ≈ `SEND_TIMEOUT_MS + 5 detik`.
+5. **`SEND_TIMEOUT_MS` adalah anggaran total request, dihitung sejak request masuk.** Termasuk menunggu mutex, sisa `MIN_GAP_MS`, composing 1–2 detik, retry, dan menunggu ACK. Jika sisa waktu tidak cukup untuk jeda retry + percobaan berikutnya (minimal 500 ms), loop berhenti dan hasilnya `504 send_timeout` (bukan `502 send_error`). Setelah fase WhatsApp, mirror/fallback Telegram berjalan sekali dengan timeout sendiri 5 detik → response terburuk ≈ `SEND_TIMEOUT_MS + 5 detik`.
 6. **Retry hanya untuk kegagalan sementara.** Yang di-retry: error tulis WebSocket, timeout ACK, error transient lain. Yang tidak: NACK server dan penolakan 4xx permanen, serta koneksi yang sudah tidak `connected` (langsung `503`). Retry memakai pesan yang sama dengan ID pesan baru; jeda retry `max(acak 1–2 dtk, sisa MIN_GAP_MS)` sehingga retry tidak pernah lebih rapat dari `MIN_GAP_MS`.
-7. **Idempotency di memori.** Key = `ticketId + SHA-256(message)`; hanya response sukses yang disimpan, TTL 24 jam; teks pesan tidak disimpan (hanya hash). Pengecekan dilakukan sebelum antre **dan** dicek ulang di dalam mutex, sehingga dua request identik yang datang bersamaan hanya mengirim sekali. Konsekuensi: cache hilang saat restart, dan request tanpa `ticketId` tidak pernah di-dedupe.
+7. **Idempotency di memori.** Key WhatsApp = `ticketId + SHA-256(message) + JID target` (Telegram-only memakai `ticketId [+ threadId] + SHA-256(message)`); hanya response sukses yang disimpan, TTL 24 jam; teks pesan tidak disimpan (hanya hash). Pengecekan dilakukan sebelum antre **dan** dicek ulang di dalam mutex, sehingga dua request identik yang datang bersamaan hanya mengirim sekali. Konsekuensi: cache hilang saat restart, dan request tanpa `ticketId` tidak pernah di-dedupe. Karena JID target bagian dari key, tiket/pesan sama ke dua grup berbeda tetap terkirim ke keduanya.
 8. **Ambigu saat `send_timeout`.** Jika ACK tidak datang dalam batas waktu, pesan mungkin saja tetap sampai ke grup sesaat kemudian. Ini tidak bisa dihindari pada pengiriman sinkron. Next.js dapat menunggu sebentar / memeriksa grup sebelum mengirim ulang manual; kirim ulang dengan `ticketId` + pesan sama setelah notifikasi sukses tercatat akan otomatis di-dedupe.
-9. **Hanya JID grup.** `to` dan `DEFAULT_GROUP_JID` wajib berakhiran `@g.us`; nomor pribadi, broadcast, dan status ditolak `400`. Tidak ada fitur broadcast massal — satu pesan per request ke satu grup.
+9. **Hanya JID grup; multi-target eksplisit dan berurutan.** `to` (string atau array 1–10 JID unik) dan `DEFAULT_GROUP_JID(S)` wajib berakhiran `@g.us`; nomor pribadi, broadcast, dan status ditolak `400`. Tidak ada broadcast massal implisit/paralel: multi-target diproses berurutan dalam satu request di bawah mutex yang sama, tiap target kena `MIN_GAP_MS` dan composing sendiri, budget `SEND_TIMEOUT_MS` dipakai bersama, fallback Telegram dikirim sekali per request, dan idempotency disimpan per `ticketId + pesan + JID target` (single-target tetap kompatibel dengan bentuk response lama).
 10. **Composing sekali per request.** Presence `composing` dikirim sebelum percobaan pertama lalu menunggu acak 1–2 detik. Kegagalan mengirim presence tidak pernah memblokir pengiriman pesan. Retry tidak mengulang composing (cukup jeda retry).
 11. **Keamanan.** Bind default `127.0.0.1`; perbandingan token memakai SHA-256 + `timingSafeEqual` (konstan waktu, tidak membocorkan panjang); rate limit per IP (`express-rate-limit`, in-memory); body limit 100kb; `x-powered-by` dimatikan. Log pino hanya berisi metadata (`ticketId`, `messageId`, `status`, `error`, `fallback`, durasi) — tidak pernah token, header Authorization, isi auth state, atau isi pesan. Logger Baileys dikunci di level `warn` karena log debug-nya bisa memuat isi chat. Token bot Telegram tidak pernah di-log (URL request tidak pernah dicetak).
 12. **`GET /groups` live.** Diambil langsung dari WhatsApp saat diminta (timeout 15 detik), diurutkan berdasarkan nama. Volume kecil (10 pesan/hari) sehingga tidak perlu cache.
 13. **Tanpa database/Redis/BullMQ.** Semua state (koneksi, cache idempotency, `lastSentAt`) ada di memori proses; yang perlu persisten hanyalah `auth_state`.
-14. **Topic Telegram lewat `threadId` opsional (tanpa breaking change).** `POST /send` menerima `threadId` (integer positif atau string digit positif; dinormalisasi ke integer). Field ini hanya diteruskan ke Bot API sebagai `message_thread_id` bila diberikan — tanpa `threadId`, payload Telegram dan key idempotency (`ticketId + SHA-256(message)`) sama persis dengan sebelumnya. Dengan `threadId`, key menjadi `ticketId + threadId + SHA-256(message)` sehingga topic berbeda tidak saling menimpa; replay `ticketId + message + threadId` yang sama tetap `duplicate: true`. Validasi dilakukan di schema zod yang sama (`400` dengan pesan `threadId must be a positive integer`); `ticketId` kini menolak karakter kontrol agar segmen key tidak ambigu. Error Telegram terkait topic (mis. `message thread not found`, `TOPIC_CLOSED`) adalah `4xx` permanen → `502 send_error` tanpa retry. Di mode WhatsApp field ini divalidasi tetapi tidak dipakai. Log pengiriman menyertakan `threadId` untuk korelasi (tetap tanpa isi pesan/token).
+14. **Topic Telegram lewat `threadId` opsional (tanpa breaking change).** `POST /send` menerima `threadId` (integer positif atau string digit positif; dinormalisasi ke integer). Field ini diteruskan ke Bot API sebagai `message_thread_id` bila diberikan — di mode Telegram-only maupun mirror Telegram di mode WhatsApp (pengiriman WhatsApp mengabaikannya) — tanpa `threadId`, payload Telegram dan key idempotency sama persis dengan sebelumnya. Dengan `threadId`, key mirror/Telegram-only menjadi `ticketId + threadId + SHA-256(message)` sehingga topic berbeda tidak saling menimpa; replay `ticketId + message + threadId` yang sama tetap `duplicate: true`. Validasi dilakukan di schema zod yang sama (`400` dengan pesan `threadId must be a positive integer`); `ticketId` menolak karakter kontrol agar segmen key tidak ambigu. Error Telegram terkait topic (mis. `message thread not found`, `TOPIC_CLOSED`) adalah `4xx` permanen → `502 send_error` tanpa retry di Telegram-only, atau `telegram: "failed"` di mirror WhatsApp. Log pengiriman menyertakan `threadId` untuk korelasi (tetap tanpa isi pesan/token).
 15. **Mode Telegram-only eksplisit (`TELEGRAM_ONLY=true`), bukan "WA kebetulan belum connected".** Di mode ini Baileys tidak dibuat sama sekali (tidak ada socket, QR, pairing, alert pairing, atau sentuhan ke `auth_state`), sehingga tidak ada state WhatsApp setengah jalan yang membingungkan. `POST /send` tidak lagi mewajibkan `to`/`DEFAULT_GROUP_JID`; Telegram menjadi channel utama dan response suksesnya jujur: `200 { status: "sent", channel: "telegram", messageId: <message_id Telegram>, sentAt }`. Kegagalan Telegram diklasifikasi: `429`/`5xx`/timeout/jaringan di-retry, `4xx` lain permanen; bila gagal final → `502/504 { status: "failed", error, fallback: "telegram_failed" }`. Idempotency `ticketId + pesan` berlaku untuk pengiriman Telegram yang sukses (menutup celah duplikat saat retry manual di mode ini), sedangkan pada mode normal idempotency hanya menyimpan pengiriman WhatsApp yang sukses — fallback Telegram tidak di-cache. Mengganti mode cukup lewat env + restart; tidak ada perubahan kode/klien.
+
+16. **Mode WhatsApp + Telegram ON (mirror/log) saat `TELEGRAM_ONLY=false` dan kredensial Telegram diisi.** Setiap `POST /send` mengirim ke grup WhatsApp target dan **juga** mengirim teks yang sama ke `TELEGRAM_CHAT_ID` sekali per request (bukan per target), dengan `threadId`/`button` diteruskan ke Telegram dan idempotency mirror sendiri (`ticketId + pesan + threadId + button`, 24 jam, memori). Jika WhatsApp sukses, response `200` menyertakan `telegram: "sent" | "duplicate" | "failed"`; kegagalan mirror tidak membatalkan status sukses WhatsApp dan replay payload sama akan mengulang mirror tanpa mengirim ulang WhatsApp. Jika WhatsApp gagal, Telegram tetap menerima pesan sebagai fallback dan response `failed`/`partial` memakai `fallback` (`telegram_sent` | `telegram_failed` | `disabled`). Jika kredensial Telegram kosong, mode WhatsApp hanya mengirim ke WhatsApp (`fallback: "disabled"`, tanpa field `telegram`). Mirror/fallback Telegram memakai satu percobaan dengan timeout 5 detik (tanpa retry internal), setelah fase WhatsApp.
+
+17. **Routing channel eksplisit (`channel`) dan mode Telegram-only aman.** Field opsional `channel` (`"whatsapp" | "telegram" | "both"`, default `"both"`; kosong = default) memisahkan channel tanpa mengubah request lama. Di mode WhatsApp `channel:"whatsapp"` hanya mengirim WhatsApp dan memakai `fallback:"disabled"` (tidak menyentuh cache/idempotency Telegram); `channel:"telegram"` hanya mengirim Telegram lewat pipeline Telegram (retry internal, `threadId`/`button`, idempotency Telegram yang sama dengan mirror `"both"`, tidak butuh `to`; kredensial kosong → `503 telegram_disabled` fallback `disabled`); `channel:"both"` = perilaku v1.3. Di `TELEGRAM_ONLY=true`, `channel:"whatsapp"` ditolak `400` dengan issue path `channel`. Key WhatsApp tetap `ticketId + pesan + JID`, key Telegram tetap `ticketId + pesan + threadId + button`.
 
 ---
 

@@ -35,6 +35,7 @@ const HTTP_STATUS_BY_ERROR: Record<SendFailureError, number> = {
   whatsapp_disconnected: 503,
   send_timeout: 504,
   send_error: 502,
+  telegram_disabled: 503,
 };
 
 const defaultSleep = (ms: number): Promise<void> =>

@@ -132,6 +132,38 @@ describe('buildIdempotencyKey', () => {
     expect(withButton).not.toContain('Lihat Tiket');
   });
 
+  it('includes the WhatsApp target JID so two groups get separate keys', () => {
+    const message = 'Tiket baru: printer macet';
+    const groupA = '120363012345678901@g.us';
+    const groupB = '120363012345678902@g.us';
+    const keyA = buildIdempotencyKey('T-100', message, undefined, undefined, groupA);
+    const keyAReplay = buildIdempotencyKey('T-100', message, undefined, undefined, groupA);
+    const keyB = buildIdempotencyKey('T-100', message, undefined, undefined, groupB);
+    const legacy = buildIdempotencyKey('T-100', message);
+
+    expect(keyA).toBe(keyAReplay);
+    expect(keyA).not.toBe(keyB);
+    expect(keyA).not.toBe(legacy);
+    expect(keyA).not.toContain('printer');
+  });
+
+  it('keeps WhatsApp target key independent from threadId/button, while Telegram keys include them', () => {
+    const message = 'Tiket baru: printer macet';
+    const groupA = '120363012345678901@g.us';
+    const button = { text: 'Lihat Tiket', url: 'https://ops.example.com/tickets/T-1' };
+
+    const waPlain = buildIdempotencyKey('T-100', message, undefined, undefined, groupA);
+    const waWithTopic = buildIdempotencyKey('T-100', message, undefined, undefined, groupA);
+    expect(waWithTopic).toBe(waPlain);
+
+    const telegramTopic1 = buildIdempotencyKey('T-100', message, 111);
+    const telegramTopic2 = buildIdempotencyKey('T-100', message, 222);
+    const telegramTopic1Button = buildIdempotencyKey('T-100', message, 111, button);
+    expect(telegramTopic1).not.toBe(telegramTopic2);
+    expect(telegramTopic1).not.toBe(telegramTopic1Button);
+    expect(telegramTopic1).not.toBe(waPlain);
+  });
+
   it('separates segments so a threadId key cannot collide with a look-alike ticketId', () => {
     const message = 'pesan';
     // Ticket ids containing the NUL separator are rejected by the HTTP validation,

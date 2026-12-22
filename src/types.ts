@@ -11,7 +11,13 @@ export type WaConnectionStatus = 'connected' | 'connecting' | 'needs_qr' | 'logg
  */
 export type ServiceStatus = WaConnectionStatus | 'telegram_only';
 
-export type SendFailureError = 'whatsapp_disconnected' | 'send_timeout' | 'send_error';
+export type SendChannel = 'whatsapp' | 'telegram' | 'both';
+
+export type SendFailureError =
+  | 'whatsapp_disconnected'
+  | 'send_timeout'
+  | 'send_error'
+  | 'telegram_disabled';
 
 export type FallbackOutcome = 'telegram_sent' | 'telegram_failed' | 'disabled';
 
@@ -24,6 +30,12 @@ export interface SendSuccessResponse {
   sentAt: string;
   /** Present (and true) only when the response comes from the idempotency cache. */
   duplicate?: true;
+  /**
+   * Outcome of the Telegram mirror/log in WhatsApp mode when Telegram is
+   * configured. Absent when Telegram is not configured; absent on failed
+   * responses (see `fallback` there instead).
+   */
+  telegram?: 'sent' | 'duplicate' | 'failed';
 }
 
 /** Response when TELEGRAM_ONLY=true and Telegram delivered the message. */
@@ -46,7 +58,59 @@ export interface SendFailureResponse {
   fallback: FallbackOutcome;
 }
 
-export type SendResponse = SendSuccess | SendFailureResponse;
+/** Result for one group JID in a multi-target WhatsApp send. */
+export interface SendTargetSuccess {
+  to: string;
+  status: 'sent';
+  channel: 'whatsapp';
+  messageId: string;
+  sentAt: string;
+  /** Present (and true) only when this target was answered from the idempotency cache. */
+  duplicate?: true;
+}
+
+export interface SendTargetFailure {
+  to: string;
+  status: 'failed';
+  error: SendFailureError;
+  fallback: FallbackOutcome;
+}
+
+export type SendTargetResult = SendTargetSuccess | SendTargetFailure;
+
+/** All targets in a multi-target WhatsApp send succeeded. HTTP 200. */
+export interface SendMultiSuccessResponse {
+  status: 'sent';
+  channel: 'whatsapp';
+  results: SendTargetSuccess[];
+  /** Outcome of the Telegram mirror/log when Telegram is configured. */
+  telegram?: 'sent' | 'duplicate' | 'failed';
+}
+
+/** At least one target succeeded and at least one failed. HTTP 207. */
+export interface SendMultiPartialResponse {
+  status: 'partial';
+  channel: 'whatsapp';
+  results: SendTargetResult[];
+  /** Outcome of the single Telegram fallback performed for the failed target(s). */
+  fallback: FallbackOutcome;
+}
+
+/** Every target in a multi-target WhatsApp send failed. HTTP 502/503/504. */
+export interface SendMultiFailureResponse {
+  status: 'failed';
+  channel: 'whatsapp';
+  error: SendFailureError;
+  fallback: FallbackOutcome;
+  results: SendTargetFailure[];
+}
+
+export type SendResponse =
+  | SendSuccess
+  | SendFailureResponse
+  | SendMultiSuccessResponse
+  | SendMultiPartialResponse
+  | SendMultiFailureResponse;
 
 export interface SendOutcome {
   httpStatus: number;
@@ -58,20 +122,25 @@ export interface TelegramInlineButton {
   url: string;
 }
 
-/** Input accepted by the HTTP layer; `to` is optional (DEFAULT_GROUP_JID / telegram-only mode). */
+/** Input accepted by the HTTP layer; `to` is optional (DEFAULT_GROUP_JID(S) / telegram-only mode). */
 export interface SendRequestInput {
-  to?: string;
+  /** Explicit routing: "whatsapp" | "telegram" | "both". Defaults to "both". */
+  channel?: SendChannel;
+  /** One group JID, or several group JIDs for a multi-target WhatsApp send. */
+  to?: string | string[];
   message: string;
   ticketId?: string;
   /**
-   * Telegram forum topic / thread id (positive integer). Only used in
-   * TELEGRAM_ONLY mode; ignored by the WhatsApp sender. Normalized from the
-   * HTTP request (integer or digit string) and included in the idempotency key.
+   * Telegram forum topic / thread id (positive integer). Used when sending to
+   * Telegram (TELEGRAM_ONLY mode, channel:"telegram", or mirror channel:"both");
+   * ignored by the WhatsApp sender. Normalized from the HTTP request (integer
+   * or digit string) and included in the Telegram idempotency key.
    */
   threadId?: number;
   /**
    * Optional inline URL button for Telegram (one button below the message).
-   * Ignored by the WhatsApp sender.
+   * Used for every Telegram send (TELEGRAM_ONLY, channel:"telegram", mirror
+   * channel:"both"); ignored by the WhatsApp sender.
    */
   button?: TelegramInlineButton;
 }
@@ -124,6 +193,14 @@ export interface TelegramPort {
   sendFallback(text: string): Promise<FallbackOutcome>;
   /** Sends an operational alert to the admin chat. Never throws. */
   sendSystemAlert(text: string): Promise<void>;
+  /**
+   * Sends a Telegram message (used as mirror/log in WhatsApp mode). Supports
+   * optional topic/thread and inline button. Never throws.
+   */
+  sendPrimary(
+    text: string,
+    options?: { timeoutMs?: number; threadId?: number; button?: TelegramInlineButton },
+  ): Promise<TelegramSendResult>;
 }
 
 /** Result of one Telegram sendMessage call. */

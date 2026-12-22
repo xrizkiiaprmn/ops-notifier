@@ -66,6 +66,12 @@ class FakeTransport implements SendTransport {
 class FakeTelegram implements TelegramPort {
   readonly fallbackTexts: string[] = [];
   readonly alerts: string[] = [];
+  readonly primaryCalls: Array<{
+    text: string;
+    timeoutMs?: number;
+    threadId?: number;
+    button?: { text: string; url: string };
+  }> = [];
   outcome: FallbackOutcome;
 
   constructor(
@@ -78,6 +84,17 @@ class FakeTelegram implements TelegramPort {
   async sendFallback(text: string): Promise<FallbackOutcome> {
     this.fallbackTexts.push(text);
     return this.enabled ? this.outcome : 'disabled';
+  }
+
+  async sendPrimary(
+    text: string,
+    options: { timeoutMs?: number; threadId?: number; button?: { text: string; url: string } } = {},
+  ): Promise<{ ok: boolean; messageId?: string; retryable: boolean }> {
+    this.fallbackTexts.push(text);
+    this.primaryCalls.push({ text, ...options });
+    if (!this.enabled) return { ok: false, retryable: false };
+    if (this.outcome === 'telegram_failed') return { ok: false, retryable: true };
+    return { ok: true, messageId: `TG-${this.primaryCalls.length}`, retryable: false };
   }
 
   async sendSystemAlert(text: string): Promise<void> {
@@ -488,5 +505,527 @@ describe('SendService - serialization and MIN_GAP_MS', () => {
     expect(outcome.httpStatus).toBe(200);
     expect(transport.calls[1]!.startedAt - transport.calls[0]!.endedAt).toBe(300);
     expect(clock.now()).toBeGreaterThan(0);
+  });
+});
+
+describe('SendService - multiple targets', () => {
+  const GROUP_B = '120363099999999999@g.us';
+
+  it('sends to every target in order with composing and MIN_GAP_MS between them', async () => {
+    const { service, transport, clock } = createHarness({
+      minGapMs: 20,
+      composeDelayMs: () => 5,
+    });
+    transport.handler = async (call) => {
+      clock.advance(10);
+      return { messageId: `MSG-${call.index}` };
+    };
+
+    const outcome = await service.send({
+      to: [GROUP, GROUP_B],
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+    });
+
+    expect(outcome.httpStatus).toBe(200);
+    expect(outcome.body).toEqual({
+      status: 'sent',
+      channel: 'whatsapp',
+      results: [
+        {
+          to: GROUP,
+          status: 'sent',
+          channel: 'whatsapp',
+          messageId: 'MSG-1',
+          sentAt: new Date(Date.parse('2026-01-15T08:00:00.000Z') + 15).toISOString(),
+        },
+        {
+          to: GROUP_B,
+          status: 'sent',
+          channel: 'whatsapp',
+          messageId: 'MSG-2',
+          sentAt: new Date(Date.parse('2026-01-15T08:00:00.000Z') + 50).toISOString(),
+        },
+      ],
+    });
+    expect(transport.calls.map((call) => call.jid)).toEqual([GROUP, GROUP_B]);
+    expect(transport.composingCalls.map((call) => call.jid)).toEqual([GROUP, GROUP_B]);
+    // Target B waits the 20ms gap after A finishes, then its own 5ms composing.
+    expect(transport.calls[1]!.startedAt - transport.calls[0]!.endedAt).toBe(25);
+  });
+
+  it('keeps ticketId + message idempotency per target JID (separate single sends both deliver)', async () => {
+    const { service, transport } = createHarness();
+
+    const first = await service.send({ to: GROUP, message: TICKET_MESSAGE, ticketId: 'T-1' });
+    const second = await service.send({ to: GROUP_B, message: TICKET_MESSAGE, ticketId: 'T-1' });
+    const replay = await service.send({ to: GROUP, message: TICKET_MESSAGE, ticketId: 'T-1' });
+
+    expect(first.httpStatus).toBe(200);
+    expect(second.httpStatus).toBe(200);
+    expect(first.body).not.toHaveProperty('duplicate');
+    expect(second.body).not.toHaveProperty('duplicate');
+    expect(replay.body).toEqual({ ...first.body, duplicate: true });
+    expect(transport.calls).toHaveLength(2);
+    expect(transport.calls.map((call) => call.jid)).toEqual([GROUP, GROUP_B]);
+  });
+
+  it('replays a multi-target request as duplicate per cached target without sending again', async () => {
+    const { service, transport } = createHarness();
+
+    const first = await service.send({ to: [GROUP, GROUP_B], message: TICKET_MESSAGE, ticketId: 'T-1' });
+    const replay = await service.send({ to: [GROUP, GROUP_B], message: TICKET_MESSAGE, ticketId: 'T-1' });
+
+    expect(first.httpStatus).toBe(200);
+    expect(replay.httpStatus).toBe(200);
+    expect(replay.body).toEqual({
+      status: 'sent',
+      channel: 'whatsapp',
+      results: (first.body as { results: unknown[] }).results.map((result) => ({
+        ...(result as Record<string, unknown>),
+        duplicate: true,
+      })),
+    });
+    expect(transport.calls).toHaveLength(2);
+  });
+
+  it('returns 207 partial with one Telegram fallback and caches the targets that succeeded', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+    let failB = true;
+    transport.handler = async (call) => {
+      if (call.jid === GROUP_B && failB) {
+        throw new WaSendError('send_error', 'permanent reject on B', { retryable: false });
+      }
+      return { messageId: `MSG-${call.index}` };
+    };
+
+    const partial = await service.send({ to: [GROUP, GROUP_B], message: TICKET_MESSAGE, ticketId: 'T-1' });
+
+    expect(partial.httpStatus).toBe(207);
+    expect(partial.body).toEqual({
+      status: 'partial',
+      channel: 'whatsapp',
+      fallback: 'telegram_sent',
+      results: [
+        expect.objectContaining({ to: GROUP, status: 'sent', messageId: 'MSG-1', channel: 'whatsapp' }),
+        { to: GROUP_B, status: 'failed', error: 'send_error', fallback: 'telegram_sent' },
+      ],
+    });
+    expect(telegram.fallbackTexts).toEqual([TICKET_MESSAGE]); // once per request, not per target
+    expect(transport.calls.map((call) => call.jid)).toEqual([GROUP, GROUP_B]);
+
+    failB = false;
+    const retry = await service.send({ to: [GROUP, GROUP_B], message: TICKET_MESSAGE, ticketId: 'T-1' });
+
+    expect(retry.httpStatus).toBe(200);
+    const retryResults = (retry.body as unknown as { results: Array<Record<string, unknown>> }).results;
+    expect(retryResults[0]).toMatchObject({ to: GROUP, duplicate: true, messageId: 'MSG-1' });
+    expect(retryResults[1]).toMatchObject({ to: GROUP_B, status: 'sent', messageId: 'MSG-3' });
+    expect(retryResults[1]).not.toHaveProperty('duplicate');
+    expect(transport.calls).toHaveLength(3);
+    expect(telegram.fallbackTexts).toHaveLength(1);
+  });
+
+  it('returns 502 failed with per-target results and a single fallback when every target fails', async () => {
+    const { service, transport, telegram } = createHarness();
+    transport.handler = async () => {
+      throw new WaSendError('send_error', 'permanent reject', { retryable: false });
+    };
+
+    const outcome = await service.send({ to: [GROUP, GROUP_B], message: TICKET_MESSAGE, ticketId: 'T-1' });
+
+    expect(outcome.httpStatus).toBe(502);
+    expect(outcome.body).toEqual({
+      status: 'failed',
+      channel: 'whatsapp',
+      error: 'send_error',
+      fallback: 'disabled',
+      results: [
+        { to: GROUP, status: 'failed', error: 'send_error', fallback: 'disabled' },
+        { to: GROUP_B, status: 'failed', error: 'send_error', fallback: 'disabled' },
+      ],
+    });
+    expect(transport.calls).toHaveLength(2);
+    expect(telegram.enabled).toBe(false);
+    expect(telegram.fallbackTexts).toEqual([]);
+  });
+
+  it('gives remaining targets send_timeout without sending when the shared budget runs out', async () => {
+    const { service, transport, telegram } = createHarness({
+      sendTimeoutMs: 40,
+      composeDelayMs: () => 20,
+      telegramEnabled: true,
+    });
+
+    const outcome = await service.send({ to: [GROUP, GROUP_B], message: TICKET_MESSAGE });
+
+    expect(outcome.httpStatus).toBe(207);
+    expect(outcome.body).toMatchObject({
+      status: 'partial',
+      fallback: 'telegram_sent',
+      results: [
+        expect.objectContaining({ to: GROUP, status: 'sent' }),
+        { to: GROUP_B, status: 'failed', error: 'send_timeout', fallback: 'telegram_sent' },
+      ],
+    });
+    expect(transport.calls.map((call) => call.jid)).toEqual([GROUP]);
+    expect(telegram.fallbackTexts).toEqual([TICKET_MESSAGE]);
+  });
+
+  it('fails all targets fast with 503 when disconnected and falls back once', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+    transport.status = 'connecting';
+
+    const outcome = await service.send({ to: [GROUP, GROUP_B], message: TICKET_MESSAGE });
+
+    expect(outcome.httpStatus).toBe(503);
+    expect(outcome.body).toEqual({
+      status: 'failed',
+      channel: 'whatsapp',
+      error: 'whatsapp_disconnected',
+      fallback: 'telegram_sent',
+      results: [
+        { to: GROUP, status: 'failed', error: 'whatsapp_disconnected', fallback: 'telegram_sent' },
+        { to: GROUP_B, status: 'failed', error: 'whatsapp_disconnected', fallback: 'telegram_sent' },
+      ],
+    });
+    expect(transport.calls).toHaveLength(0);
+    expect(telegram.fallbackTexts).toEqual([TICKET_MESSAGE]);
+  });
+});
+
+describe('SendService - Telegram mirror in WhatsApp mode', () => {
+  it('also sends a successful WhatsApp notification to Telegram once and reports telegram:"sent"', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+
+    const outcome = await service.send({ to: GROUP, message: TICKET_MESSAGE, ticketId: 'T-1' });
+
+    expect(outcome.httpStatus).toBe(200);
+    expect(outcome.body).toMatchObject({
+      status: 'sent',
+      channel: 'whatsapp',
+      messageId: 'MSG-1',
+      telegram: 'sent',
+    });
+    expect(transport.calls).toHaveLength(1);
+    expect(telegram.primaryCalls).toHaveLength(1);
+    expect(telegram.primaryCalls[0]).toMatchObject({
+      text: TICKET_MESSAGE,
+      timeoutMs: 5_000,
+    });
+    expect(telegram.fallbackTexts).toEqual([TICKET_MESSAGE]);
+  });
+
+  it('does not send the Telegram mirror again on an idempotent replay', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+
+    const first = await service.send({ to: GROUP, message: TICKET_MESSAGE, ticketId: 'T-1' });
+    const replay = await service.send({ to: GROUP, message: TICKET_MESSAGE, ticketId: 'T-1' });
+
+    expect(first.body).toMatchObject({ status: 'sent', telegram: 'sent' });
+    expect(replay.body).toMatchObject({ status: 'sent', duplicate: true, telegram: 'duplicate' });
+    expect(transport.calls).toHaveLength(1);
+    expect(telegram.primaryCalls).toHaveLength(1);
+  });
+
+  it('mirrors a multi-target send to Telegram exactly once (not per target)', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+    const groupB = '120363099999999999@g.us';
+
+    const outcome = await service.send({
+      to: [GROUP, groupB],
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+    });
+
+    expect(outcome.httpStatus).toBe(200);
+    expect(outcome.body).toMatchObject({
+      status: 'sent',
+      channel: 'whatsapp',
+      telegram: 'sent',
+      results: [
+        expect.objectContaining({ to: GROUP, status: 'sent' }),
+        expect.objectContaining({ to: groupB, status: 'sent' }),
+      ],
+    });
+    expect(transport.calls).toHaveLength(2);
+    expect(telegram.primaryCalls).toHaveLength(1);
+    expect(telegram.primaryCalls[0]!.text).toBe(TICKET_MESSAGE);
+  });
+
+  it('keeps WhatsApp success (200) when the Telegram mirror fails, and retries the mirror on replay', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+    telegram.outcome = 'telegram_failed';
+
+    const first = await service.send({ to: GROUP, message: TICKET_MESSAGE, ticketId: 'T-1' });
+
+    expect(first.httpStatus).toBe(200);
+    expect(first.body).toMatchObject({ status: 'sent', channel: 'whatsapp', telegram: 'failed' });
+    expect(first.body).not.toHaveProperty('fallback');
+    expect(transport.calls).toHaveLength(1);
+    expect(telegram.primaryCalls).toHaveLength(1);
+
+    telegram.outcome = 'telegram_sent';
+    const retry = await service.send({ to: GROUP, message: TICKET_MESSAGE, ticketId: 'T-1' });
+
+    expect(retry.httpStatus).toBe(200);
+    expect(retry.body).toMatchObject({ status: 'sent', duplicate: true, telegram: 'sent' });
+    expect(transport.calls).toHaveLength(1); // WhatsApp not resent
+    expect(telegram.primaryCalls).toHaveLength(2); // Telegram mirror retried
+  });
+
+  it('forwards threadId/button to the Telegram mirror and dedupes it per topic/button', async () => {
+    const { service, telegram } = createHarness({ telegramEnabled: true });
+    const button = { text: 'Lihat Tiket', url: 'https://ops.example.com/t/1' };
+
+    const first = await service.send({
+      to: GROUP,
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+      threadId: 123,
+      button,
+    });
+    expect(first.body).toMatchObject({ status: 'sent', telegram: 'sent' });
+    expect(first.body).not.toHaveProperty('duplicate');
+
+    const same = await service.send({
+      to: GROUP,
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+      threadId: 123,
+      button,
+    });
+    expect(same.body).toMatchObject({ duplicate: true, telegram: 'duplicate' });
+
+    const otherTopic = await service.send({
+      to: GROUP,
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+      threadId: 456,
+      button,
+    });
+    expect(otherTopic.body).toMatchObject({ duplicate: true, telegram: 'sent' });
+
+    expect(telegram.primaryCalls).toHaveLength(2);
+    expect(telegram.primaryCalls[0]).toMatchObject({ threadId: 123, button });
+    expect(telegram.primaryCalls[1]).toMatchObject({ threadId: 456, button });
+  });
+
+  it('omits the telegram field when Telegram is not configured', async () => {
+    const { service } = createHarness(); // telegramEnabled defaults to false
+    const outcome = await service.send({ to: GROUP, message: TICKET_MESSAGE, ticketId: 'T-1' });
+    expect(outcome.body).not.toHaveProperty('telegram');
+  });
+});
+
+describe('SendService - channel routing', () => {
+  const GROUP_B = '120363099999999999@g.us';
+
+  it('treats explicit channel="both" exactly like the default behavior', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+
+    const outcome = await service.send({
+      channel: 'both',
+      to: GROUP,
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+    });
+
+    expect(outcome.httpStatus).toBe(200);
+    expect(outcome.body).toMatchObject({
+      status: 'sent',
+      channel: 'whatsapp',
+      messageId: 'MSG-1',
+      telegram: 'sent',
+    });
+    expect(transport.calls).toHaveLength(1);
+    expect(telegram.primaryCalls).toHaveLength(1);
+  });
+
+  it('channel="whatsapp" sends only to WhatsApp and never touches Telegram (success + duplicate)', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+    const button = { text: 'Lihat Tiket', url: 'https://ops.example.com/tickets/T-1' };
+
+    const first = await service.send({
+      channel: 'whatsapp',
+      to: GROUP,
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+      threadId: 123,
+      button,
+    });
+
+    expect(first.httpStatus).toBe(200);
+    expect(first.body).toMatchObject({
+      status: 'sent',
+      channel: 'whatsapp',
+      messageId: 'MSG-1',
+    });
+    expect(first.body).not.toHaveProperty('telegram');
+    expect(transport.calls).toHaveLength(1);
+    expect(telegram.primaryCalls).toHaveLength(0);
+    expect(telegram.fallbackTexts).toHaveLength(0);
+
+    // Same ticket/message/target with different threadId/button is still the
+    // same WhatsApp idempotency key (WhatsApp ignores those Telegram fields).
+    const replay = await service.send({
+      channel: 'whatsapp',
+      to: GROUP,
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+      threadId: 456,
+      button: { text: 'Buka', url: 'https://ops.example.com/other' },
+    });
+    expect(replay.httpStatus).toBe(200);
+    expect(replay.body).toMatchObject({ status: 'sent', duplicate: true });
+    expect(replay.body).not.toHaveProperty('telegram');
+    expect(transport.calls).toHaveLength(1);
+    expect(telegram.primaryCalls).toHaveLength(0);
+
+    // Telegram cache was untouched, so a later explicit Telegram channel sends.
+    const laterTelegram = await service.send({
+      channel: 'telegram',
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+      threadId: 123,
+      button,
+    });
+    expect(laterTelegram.httpStatus).toBe(200);
+    expect(laterTelegram.body).toMatchObject({ status: 'sent', channel: 'telegram' });
+    expect(telegram.primaryCalls).toHaveLength(1);
+  });
+
+  it('channel="whatsapp" reports fallback "disabled" on failure even when Telegram is configured', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+    transport.handler = async () => {
+      throw new WaSendError('send_error', 'permanent reject', { retryable: false });
+    };
+
+    const outcome = await service.send({
+      channel: 'whatsapp',
+      to: [GROUP, GROUP_B],
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+    });
+
+    expect(outcome.httpStatus).toBe(502);
+    expect(outcome.body).toEqual({
+      status: 'failed',
+      channel: 'whatsapp',
+      error: 'send_error',
+      fallback: 'disabled',
+      results: [
+        { to: GROUP, status: 'failed', error: 'send_error', fallback: 'disabled' },
+        { to: GROUP_B, status: 'failed', error: 'send_error', fallback: 'disabled' },
+      ],
+    });
+    expect(telegram.primaryCalls).toHaveLength(0);
+    expect(telegram.fallbackTexts).toHaveLength(0);
+  });
+
+  it('channel="telegram" sends only via Telegram without WhatsApp/to and forwards threadId/button', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+    const button = { text: 'Lihat Tiket', url: 'https://ops.example.com/tickets/T-1' };
+
+    const outcome = await service.send({
+      channel: 'telegram',
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+      threadId: 123,
+      button,
+    });
+
+    expect(outcome.httpStatus).toBe(200);
+    expect(outcome.body).toEqual({
+      status: 'sent',
+      channel: 'telegram',
+      messageId: 'TG-1',
+      sentAt: new Date(Date.parse('2026-01-15T08:00:00.000Z')).toISOString(),
+    });
+    expect(outcome.body).not.toHaveProperty('duplicate');
+    expect(transport.calls).toHaveLength(0);
+    expect(transport.composingCalls).toHaveLength(0);
+    expect(telegram.primaryCalls).toHaveLength(1);
+    expect(telegram.primaryCalls[0]).toMatchObject({
+      text: TICKET_MESSAGE,
+      threadId: 123,
+      button,
+    });
+
+    const replay = await service.send({
+      channel: 'telegram',
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+      threadId: 123,
+      button,
+    });
+    expect(replay.httpStatus).toBe(200);
+    expect(replay.body).toEqual({ ...outcome.body, duplicate: true });
+    expect(telegram.primaryCalls).toHaveLength(1);
+    expect(transport.calls).toHaveLength(0);
+  });
+
+  it('shares the Telegram idempotency key between channel="telegram" and channel="both" mirror', async () => {
+    const { service, transport, telegram } = createHarness({ telegramEnabled: true });
+
+    const telegramFirst = await service.send({
+      channel: 'telegram',
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+    });
+    expect(telegramFirst.body).toMatchObject({ status: 'sent', channel: 'telegram' });
+    expect(telegram.primaryCalls).toHaveLength(1);
+
+    const bothAfter = await service.send({
+      channel: 'both',
+      to: GROUP,
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+    });
+    expect(bothAfter.httpStatus).toBe(200);
+    expect(bothAfter.body).toMatchObject({
+      status: 'sent',
+      channel: 'whatsapp',
+      telegram: 'duplicate',
+    });
+    expect(transport.calls).toHaveLength(1);
+    expect(telegram.primaryCalls).toHaveLength(1);
+
+    const bothFirst = await service.send({
+      channel: 'both',
+      to: GROUP,
+      message: TICKET_MESSAGE,
+      ticketId: 'T-2',
+    });
+    expect(bothFirst.body).toMatchObject({ status: 'sent', telegram: 'sent' });
+    expect(telegram.primaryCalls).toHaveLength(2);
+
+    const telegramAfter = await service.send({
+      channel: 'telegram',
+      message: TICKET_MESSAGE,
+      ticketId: 'T-2',
+    });
+    expect(telegramAfter.httpStatus).toBe(200);
+    expect(telegramAfter.body).toMatchObject({ status: 'sent', channel: 'telegram', duplicate: true });
+    expect(telegram.primaryCalls).toHaveLength(2);
+  });
+
+  it('channel="telegram" returns 503 telegram_disabled when Telegram credentials are missing', async () => {
+    const { service, transport, telegram } = createHarness(); // disabled
+
+    const outcome = await service.send({
+      channel: 'telegram',
+      message: TICKET_MESSAGE,
+      ticketId: 'T-1',
+    });
+
+    expect(outcome.httpStatus).toBe(503);
+    expect(outcome.body).toEqual({
+      status: 'failed',
+      error: 'telegram_disabled',
+      fallback: 'disabled',
+    });
+    expect(transport.calls).toHaveLength(0);
+    expect(telegram.primaryCalls).toHaveLength(0);
   });
 });

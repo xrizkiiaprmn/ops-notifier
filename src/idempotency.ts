@@ -71,15 +71,21 @@ export function buildIdempotencyKey(
   message: string,
   threadId?: number,
   button?: { text: string; url: string },
+  target?: string,
 ): string {
   const messageHash = createHash('sha256').update(message, 'utf8').digest('hex');
-  const base =
+  let key =
     threadId === undefined
       ? `${ticketId}\u0000${messageHash}`
       : `${ticketId}\u0000${threadId}\u0000${messageHash}`;
-  if (!button) return base;
-  const buttonHash = createHash('sha256')
-    .update(JSON.stringify({ text: button.text, url: button.url }), 'utf8')
-    .digest('hex');
-  return `${base}\u0000button\u0000${buttonHash}`;
+  if (button) {
+    const buttonHash = createHash('sha256')
+      .update(JSON.stringify({ text: button.text, url: button.url }), 'utf8')
+      .digest('hex');
+    key = `${key}\u0000button\u0000${buttonHash}`;
+  }
+  // WhatsApp target JID: keeps the same ticket/message sent to two different
+  // groups distinct. Omitted for Telegram/legacy callers, preserving old keys.
+  if (target !== undefined) key = `${key}\u0000target\u0000${target}`;
+  return key;
 }
